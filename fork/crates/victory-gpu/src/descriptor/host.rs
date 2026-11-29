@@ -1228,6 +1228,39 @@ fn view_kind(view: &View) -> u32 {
     view_stride_and_kind(view).1
 }
 
+/// A buffer view's record count as the console's descriptor holds it, for
+/// shaders that read it (`victory_shader::emit::SLOT_COUNTS_AT`): its
+/// elements, of a raw view its bytes (a raw view's elements are dwords);
+/// 0 for any other view. (Ported from victory-linux-perf 5ebb36c, tightfall.)
+fn view_records(view: &View) -> u32 {
+    let Some((_, raw, _)) = view_elements(view) else {
+        return 0;
+    };
+    let elements = view_words(view).map_or(0, |(words, unordered)| {
+        // SAFETY: buffer views' union members.
+        unsafe {
+            if unordered {
+                uav_desc(words).Anonymous.Buffer.NumElements
+            } else {
+                srv_desc(words).Anonymous.Buffer.NumElements
+            }
+        }
+    });
+    if raw { elements.saturating_mul(4) } else { elements }
+}
+
+/// The title's description of the buffer view `view` and whether it is an
+/// unordered one; `None` if `view` is not a buffer view.
+fn view_words(view: &View) -> Option<(&[u32; 10], bool)> {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => Some((d, false)),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => Some((d, true)),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => Some((d[..10].try_into().ok()?, *unordered)),
+        _ => None,
+    }
+}
+
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
 fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
@@ -1612,7 +1645,7 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_BYTES);
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -2793,7 +2826,7 @@ impl HostHeap {
             }
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
-        self.write_stride(index, stride.unwrap_or(0) | kind);
+        self.write_slot(index, stride.unwrap_or(0) | kind, view.map_or(0, view_records));
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -2810,13 +2843,24 @@ impl HostHeap {
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
+        self.write_slot(index, word, 0);
+    }
+
+    /// The stride word and the record count (`SLOT_COUNTS_AT`) of slot `index`.
+    fn write_slot(&self, index: u32, word: u32, count: u32) {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // single aligned dword: either value is one the slot had, and
-            // dynamic slots are exclusively owned until submission finishes).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
+            // while we write (single aligned dwords: either value is one the
+            // slot had, and dynamic slots are exclusively owned until
+            // submission finishes).
+            unsafe {
+                let table = *data as *mut u32;
+                table.add(index as usize).write_volatile(word);
+                let counts = victory_shader::emit::SLOT_COUNTS_AT as usize;
+                table.add(counts + index as usize).write_volatile(count);
+            }
         }
     }
 
@@ -2847,7 +2891,11 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        if kept.is_some() {
+            self.write_slot(index, view_stride_word(view), view_records(view));
+        } else {
+            self.write_stride(index, 0);
+        }
         self.keep(index, kept.flatten());
     }
 
@@ -2897,7 +2945,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.write_stride(index, made.stride_word);
+            self.write_slot(index, made.stride_word, view_records(&made.view));
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })
@@ -3009,7 +3057,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.write_stride(index, 1);
+        self.write_slot(index, 1, elements.saturating_mul(4));
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -3054,7 +3102,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 1);
+        self.write_slot(index, 1, elements.saturating_mul(4));
         self.keep(index, Some(buffer.clone()));
     }
 
