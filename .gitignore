@@ -7,6 +7,8 @@ _gl79/
 ffx/
 agility/
 *.zip
+# ...but benchmark logs are kept, zipped per test.
+!benchmarks/**/logs/*.zip
 
 # Run data and saved profile stay local; build and prebuild logs are kept.
 # A run log is a session's own: the launcher deletes the previous one when a run

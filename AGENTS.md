@@ -21,6 +21,7 @@ launcher/pick-folder.ps1    the native folder dialog behind Settings
 launcher/public/            the window (HTML/CSS/JS, hero art)
 gl79-data/launcher/         run and prebuild logs, one file per run
 memory-stack/               skornuta/victory-memory-stack, and PORTED.md
+benchmarks/                 measured runs on other machines: method, fixes, logs, per-frame CSVs
 fork/                       snapshot of the fork's source at the build commit
 attic/                      patches of work that lived in the removed forks
 ```

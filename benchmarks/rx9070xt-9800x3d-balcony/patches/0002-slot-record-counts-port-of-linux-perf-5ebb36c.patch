@@ -1,0 +1,426 @@
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 529f0d3..55ad526 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1228,6 +1228,39 @@ fn view_kind(view: &View) -> u32 {
+     view_stride_and_kind(view).1
+ }
+ 
++/// A buffer view's record count as the console's descriptor holds it, for
++/// shaders that read it (`victory_shader::emit::SLOT_COUNTS_AT`): its
++/// elements, of a raw view its bytes (a raw view's elements are dwords);
++/// 0 for any other view. (Ported from victory-linux-perf 5ebb36c, tightfall.)
++fn view_records(view: &View) -> u32 {
++    let Some((_, raw, _)) = view_elements(view) else {
++        return 0;
++    };
++    let elements = view_words(view).map_or(0, |(words, unordered)| {
++        // SAFETY: buffer views' union members.
++        unsafe {
++            if unordered {
++                uav_desc(words).Anonymous.Buffer.NumElements
++            } else {
++                srv_desc(words).Anonymous.Buffer.NumElements
++            }
++        }
++    });
++    if raw { elements.saturating_mul(4) } else { elements }
++}
++
++/// The title's description of the buffer view `view` and whether it is an
++/// unordered one; `None` if `view` is not a buffer view.
++fn view_words(view: &View) -> Option<(&[u32; 10], bool)> {
++    const BUFFER: u32 = 1;
++    match view {
++        View::Shader(_, Some(d)) if d[1] == BUFFER => Some((d, false)),
++        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => Some((d, true)),
++        View::Placed(unordered, resource, d) if resource[0] == BUFFER => Some((d[..10].try_into().ok()?, *unordered)),
++        _ => None,
++    }
++}
++
+ /// A buffer view's structure stride, whether it is raw, and its format;
+ /// `None` if `view` is not a buffer view.
+ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
+@@ -1612,7 +1645,7 @@ impl HostHeap {
+         ));
+         let strides = (!sampler)
+             .then(|| {
+-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
++                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_BYTES);
+                 let (buffer, data) = host.upload_buffer(bytes)?;
+                 // SAFETY: the buffer's whole mapping; a live buffer.
+                 let gpu = unsafe {
+@@ -2793,7 +2826,7 @@ impl HostHeap {
+             }
+         }
+         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
+-        self.write_stride(index, stride.unwrap_or(0) | kind);
++        self.write_slot(index, stride.unwrap_or(0) | kind, view.map_or(0, view_records));
+         let was = if stride.is_some() {
+             self.buffers.put(index);
+             true
+@@ -2810,13 +2843,24 @@ impl HostHeap {
+     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
+     #[inline]
+     fn write_stride(&self, index: u32, word: u32) {
++        self.write_slot(index, word, 0);
++    }
++
++    /// The stride word and the record count (`SLOT_COUNTS_AT`) of slot `index`.
++    fn write_slot(&self, index: u32, word: u32, count: u32) {
+         if let Some((_, _, data)) = &self.strides
+             && index < victory_shader::emit::SLOT_STRIDES_COUNT
+         {
+-            // SAFETY: inside the mapping; shaders read it while we write (a
+-            // single aligned dword: either value is one the slot had, and
+-            // dynamic slots are exclusively owned until submission finishes).
+-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
++            // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
++            // while we write (single aligned dwords: either value is one the
++            // slot had, and dynamic slots are exclusively owned until
++            // submission finishes).
++            unsafe {
++                let table = *data as *mut u32;
++                table.add(index as usize).write_volatile(word);
++                let counts = victory_shader::emit::SLOT_COUNTS_AT as usize;
++                table.add(counts + index as usize).write_volatile(count);
++            }
+         }
+     }
+ 
+@@ -2847,7 +2891,11 @@ impl HostHeap {
+         }
+         self.put(index);
+         self.twin_made(index, kept.is_some() && twinned(view));
+-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
++        if kept.is_some() {
++            self.write_slot(index, view_stride_word(view), view_records(view));
++        } else {
++            self.write_stride(index, 0);
++        }
+         self.keep(index, kept.flatten());
+     }
+ 
+@@ -2897,7 +2945,7 @@ impl HostHeap {
+             } else {
+                 self.clear_twin(index);
+             }
+-            self.write_stride(index, made.stride_word);
++            self.write_slot(index, made.stride_word, view_records(&made.view));
+             self.keep(index, made.kept.clone());
+             Some(made.listed)
+         })
+@@ -3009,7 +3057,7 @@ impl HostHeap {
+         self.put(index);
+         // (Bound by its handle, not read by index.)
+         self.clear_twin(index);
+-        self.write_stride(index, 1);
++        self.write_slot(index, 1, elements.saturating_mul(4));
+         self.keep(index, Some(buffer.clone()));
+     }
+ 
+@@ -3054,7 +3102,7 @@ impl HostHeap {
+         };
+         self.put(index);
+         self.clear_twin(index);
+-        self.write_stride(index, 1);
++        self.write_slot(index, 1, elements.saturating_mul(4));
+         self.keep(index, Some(buffer.clone()));
+     }
+ 
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index d23bfd9..1c9dd5e 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1149,7 +1149,23 @@ fn own_bits_on() -> bool {
+ /// wave, the view heap's limit, where the raw twins of its views start, and
+ /// what it writes for the console's own hardware.
+ pub fn host_settings() -> [u32; 4] {
+-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
++    // (`slot_counts` rides on the last word: off is a translation of its own.)
++    let counts_off = if slot_counts() { 0 } else { 1 << 31 };
++    [
++        host_max_wave(),
++        super::shader::view_heap_limit(),
++        super::shader::raw_views(),
++        host_rdna() | counts_off,
++    ]
++}
++
++/// Whether a buffer's record count read as data comes from the host's table
++/// by heap slot ([`super::shader::SLOT_COUNTS_AT`]) rather than from a size
++/// query of the host view, which the AMD driver's compiler (RDNA 4) crashes
++/// on for raw buffers picked from the heap. `VICTORY_SLOT_COUNTS=0`: queried.
++pub(super) fn slot_counts() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_COUNTS").is_none_or(|v| v != "0"))
+ }
+ 
+ static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+@@ -6601,19 +6617,32 @@ impl<'a> Lower<'a> {
+         (first, props, image, uav, used)
+         };
+         let src = Source::Loaded { load: site, first };
+-        let h = self.handle(site, &src, false, props)?;
+-        let c = self.cur;
+-        let i32t = self.s.t.i32;
+-        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+-        let mip = if image.is_some() && !uav {
+-            self.s.m.i32(0)
++        // A buffer picked from the heap: its record count from the host's
++        // table, no size query ([`slot_counts`]).
++        let table_count = if image.is_none() {
++            self.slot_count(&src)?
+         } else {
+-            self.s.m.undef(i32t)
++            None
+         };
+-        let d = self
+-            .s
+-            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
++        let d = if table_count.is_none() {
++            let h = self.handle(site, &src, false, props)?;
++            let c = self.cur;
++            let i32t = self.s.t.i32;
++            let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
++            let mip = if image.is_some() && !uav {
++                self.s.m.i32(0)
++            } else {
++                self.s.m.undef(i32t)
++            };
++            Some(
++                self.s
++                    .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]),
++            )
++        } else {
++            None
++        };
++        let c = self.cur;
++        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d.expect("a size query"), k);
+         let words: Vec<(u32, V)> = match image {
+             Some(kind) => {
+                 let one = self.s.m.i32(1);
+@@ -6653,12 +6682,15 @@ impl<'a> Lower<'a> {
+             }
+             None => {
+                 // A raw view counts bytes; the descriptor's record count is in elements.
+-                let n = field(self, 0);
+                 let stride = used.map_or(0, |u| u.stride);
+                 let counted = inst
+                     .write(Reg::S(code + first + 2))
+                     .is_some_and(|v| self.read_as_number(v));
+-                let n = if props.0 & 0xFF == 11 && stride > 1 {
++                let n = if let Some(n) = table_count {
++                    // The console's own count already.
++                    n
++                } else if props.0 & 0xFF == 11 && stride > 1 {
++                    let n = field(self, 0);
+                     let k = self.s.m.i32(stride);
+                     self.s.m.bin(c, Bin::UDiv, n, k)
+                 } else if props.0 & 0xFF == 11
+@@ -6666,11 +6698,12 @@ impl<'a> Lower<'a> {
+                     && let Some(stride) = self.slot_stride(&src)?
+                 {
+                     // Picked from the heap: the host's table has the stride.
++                    let n = field(self, 0);
+                     let (i32t, one) = (self.s.t.i32, self.s.m.i32(1));
+                     let k = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[stride, one]);
+                     self.s.m.bin(c, Bin::UDiv, n, k)
+                 } else {
+-                    n
++                    field(self, 0)
+                 };
+                 let mut words = vec![(2, n)];
+                 // Its address too, where the code computes with it and the
+@@ -7630,6 +7663,54 @@ impl<'a> Lower<'a> {
+         Ok(Some(v))
+     }
+ 
++    /// The record count of the buffer view `src` names, from the host's
++    /// table ([`super::shader::SLOT_COUNTS_AT`]); `None` for a view outside
++    /// the view heap (a root view), or with `VICTORY_SLOT_COUNTS=0`. A
++    /// descriptor table is a place in the heap, so its views have slots too.
++    fn slot_count(&mut self, src: &Source) -> Result<Option<V>, Why> {
++        if !slot_counts() {
++            return Ok(None);
++        }
++        let Source::Loaded { load, first } = src else {
++            return Ok(None);
++        };
++        let heap = self
++            .scalar
++            .get(load)
++            .and_then(|a| self.x.native.layout.get(a.param))
++            .is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table));
++        if !heap {
++            return Ok(None);
++        }
++        let c = self.cur;
++        let slot = self.heap_index(*load, *first, false)?;
++        // Inside the table whatever the index, as `slot_word`'s.
++        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
++        let i32t = self.s.t.i32;
++        let slot = self
++            .s
++            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
++        self.s.m.tag(slot, Tag::Clamp);
++        let at = self.s.m.i32(super::shader::SLOT_COUNTS_AT);
++        let dword = self.s.m.bin(c, Bin::Add, slot, at);
++        let two = self.s.m.i32(2);
++        let byte = self.s.m.bin(c, Bin::Shl, dword, two);
++        let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
++        let iu = self.s.m.undef(self.s.t.i32);
++        let mask = self.s.m.i8(1);
++        let align = self.s.m.i32(4);
++        let r = self.s.op(
++            c,
++            "rawBufferLoad.f32",
++            Attr::ReadOnly,
++            self.s.t.res_ret,
++            139,
++            &[h, byte, iu, mask, align],
++        );
++        let f = self.s.m.extract(c, r, 0);
++        Ok(Some(self.as_int(f)))
++    }
++
+     /// The heap index of a descriptor that may differ between lanes,
+     /// computed in the current block (or, chosen by control flow, at the
+     /// join).
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 5adbe1a..d12821f 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -122,7 +122,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
++    SLOT_COUNTS_AT, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+ };
+ 
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index 4d5f921..83468e8 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -39,6 +39,16 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
+ pub const VIEW_SIGNED: u32 = 1 << 30;
+ /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
+ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
++/// Where in the [`SLOT_STRIDES`] buffer the record counts start, after the
++/// strides: dword `SLOT_COUNTS_AT + i` is the record count of the buffer view
++/// at heap slot `i` as the console's descriptor holds it (elements of a
++/// structured or typed view, bytes of a raw one; 0: none). Shaders read it
++/// instead of asking the host view's size: the AMD driver's compiler (RDNA 4)
++/// crashes on a size query of a raw buffer picked from the heap. Ported from
++/// zocram4cc/victory-linux-perf 5ebb36c (tightfall, after Belobug 1503444b).
++pub const SLOT_COUNTS_AT: u32 = SLOT_STRIDES_COUNT;
++/// Bytes of the whole [`SLOT_STRIDES`] buffer: the strides, then the counts.
++pub const SLOT_STRIDES_BYTES: u32 = (SLOT_COUNTS_AT + SLOT_STRIDES_COUNT) * 4;
+ 
+ /// Title memory by address (`resource::MEMORY`): console code reads and
+ /// writes through raw 40-bit addresses it takes from root constants,
+diff --git a/crates/victory-shader/src/emit/size_tests.rs b/crates/victory-shader/src/emit/size_tests.rs
+index 9c78bf4..bc920b7 100644
+--- a/crates/victory-shader/src/emit/size_tests.rs
++++ b/crates/victory-shader/src/emit/size_tests.rs
+@@ -178,6 +178,8 @@ fn sizes_of_a_volume_or_an_array_stay_untranslated() {
+ /// it tests the record count of a view it never reads.
+ #[test]
+ fn the_record_count_of_a_structured_buffer_nothing_reads() {
++    // The console's view counts three elements of 16 bytes.
++    super::waterfall_tests::TITLE_COUNTS.with(|c| *c.borrow_mut() = vec![3]);
+     let words = [TABLE, COUNT, STORE].concat();
+     let shader = build(&words, (4, 16)).expect("translates");
+     let (data, texel) = ([0u32; 12], [[0.0; 4]; 1]);
+@@ -202,6 +204,7 @@ fn the_record_count_of_a_structured_buffer_nothing_reads() {
+ /// program also reads by index.
+ #[test]
+ fn the_record_count_of_a_structured_buffer_read_by_index() {
++    super::waterfall_tests::TITLE_COUNTS.with(|c| *c.borrow_mut() = vec![3]);
+     let load = [
+         0x7E06_0280, // v_mov_b32 v3, 0
+         0xE030_2000, // buffer_load_dword v5, v3, s[8:11], 0 idxen
+diff --git a/crates/victory-shader/src/emit/waterfall_tests.rs b/crates/victory-shader/src/emit/waterfall_tests.rs
+index 85e2b1a..d4b839c 100644
+--- a/crates/victory-shader/src/emit/waterfall_tests.rs
++++ b/crates/victory-shader/src/emit/waterfall_tests.rs
+@@ -97,6 +97,37 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
+ /// Runs `shader` with `views` at heap indices 0.. (the UAV last) on the
+ /// hardware GPU and on WARP (each skipped without a device) and returns,
+ /// per one that ran, the UAV's 32 dwords.
++thread_local! {
++    /// The record counts the title's views at heap slots 0.. hold, where
++    /// they differ from the host view's (a structured view the runtime makes
++    /// raw counts elements on the console, bytes on the host).
++    pub(super) static TITLE_COUNTS: std::cell::RefCell<Vec<u32>> =
++        const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// The host's table by heap slot (`SLOT_STRIDES`) for `views`: the record
++/// counts from `SLOT_COUNTS_AT` on (the strides stay 0, as unbound).
++fn slot_table(views: &[View]) -> Vec<u32> {
++    use super::{SLOT_COUNTS_AT, SLOT_STRIDES_COUNT};
++    let mut table = vec![0u32; (SLOT_COUNTS_AT + SLOT_STRIDES_COUNT) as usize];
++    for (i, view) in views.iter().enumerate() {
++        if let View::Buffer { data, stride } = view {
++            let bytes = data.len() as u32 * 4;
++            table[SLOT_COUNTS_AT as usize + i] = match stride {
++                Stride::Raw => bytes,
++                Stride::Typed => bytes / 16,
++                Stride::Structured(b) | Stride::Format(_, b) => bytes / (*b).max(1),
++            };
++        }
++    }
++    TITLE_COUNTS.with(|c| {
++        for (i, &n) in c.borrow().iter().enumerate() {
++            table[SLOT_COUNTS_AT as usize + i] = n;
++        }
++    });
++    table
++}
++
+ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+     let samplers = [D3D12_SAMPLER_DESC {
+         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+@@ -132,12 +163,36 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
+             assert_eq!(u.root, RootType::Table, "{u:?}");
+             ud[u.index as usize] = 0;
+         }
++        let mut roots = vec![(0, Root::Constants(ud))];
++        // The table by heap slot, at the root parameter `Host` gives it
++        // (after the constants, root views by slot, then kind).
++        let mut root_views: Vec<(u8, u8)> = shader
++            .root_cbvs
++            .iter()
++            .map(|&r| (r, 0))
++            .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
++            .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
++            .collect();
++        root_views.sort_unstable();
++        root_views.dedup();
++        if let Some(at) = root_views
++            .iter()
++            .position(|&v| v == (super::SLOT_STRIDES, 1))
++        {
++            roots.push((
++                1 + at as u32,
++                Root::View {
++                    srv: true,
++                    data: slot_table(views),
++                },
++            ));
++        }
+         let words = host
+             .dispatch(
+                 &root,
+                 &pso,
+                 &Dispatch {
+-                    roots: vec![(0, Root::Constants(ud))],
++                    roots,
+                     views,
+                     samplers: &samplers,
+                     groups: [1, 1, 1],
