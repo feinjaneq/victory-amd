@@ -1,0 +1,14 @@
+diff --git a/crates/victory-shader/src/emit/bitcode/opt.rs b/crates/victory-shader/src/emit/bitcode/opt.rs
+index d3ce5cd..1804470 100644
+--- a/crates/victory-shader/src/emit/bitcode/opt.rs
++++ b/crates/victory-shader/src/emit/bitcode/opt.rs
+@@ -743,6 +743,9 @@ impl Module {
+             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
+             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
+             Op::Extract(a, n) => Key::Extract(*a, *n),
++            // a-publier f962387 (#324): AMD's RDNA4 compiler crashes when one
++            // `getDimensions` serves the uses of another below it.
++            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
+             Op::Call(f, args) => Key::Call(*f, args.clone()),
+             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
+             Op::Load(p) => Key::Load(*p),

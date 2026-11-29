@@ -69,6 +69,13 @@ recorded run wrote down — on this machine 2,991 pipelines in ten seconds. The
 loop is: record on → play a little → warm → record off. `warm` goes on where it
 stopped, so it is safe to run again after another recorded session.
 
+## Benchmarks
+
+[`benchmarks/rx9070xt-9800x3d-balcony/`](benchmarks/rx9070xt-9800x3d-balcony/README.md): one fixed place in the
+game, measured on a Radeon RX 9070 XT + Ryzen 7 9800X3D, in four modes (no FSR, FSR, FSR + ray tracing, ray
+tracing alone). It covers the two RDNA 4 shader-compiler fixes the runtime needs on that card, how to warm every
+pipeline, every run's log, and the per-frame times.
+
 ## Measuring a session
 
 `diagnose.cmd` runs one session with the run's own per-five-second statistics
